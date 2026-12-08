@@ -1,0 +1,30 @@
+gnome-shell:
+  Installed: 50.4-1+kali1
+  Candidate: 51.0-4+kali1
+  Version table:
+     51.0-4+kali1 500
+        500 http://http.kali.org/kali kali-rolling/main amd64 Packages
+ *** 50.4-1+kali1 100
+        100 /var/lib/dpkg/status
+mutter:
+  Installed: (none)
+  Candidate: 51.0-3
+  Version table:
+     51.0-3 500
+        500 http://http.kali.org/kali kali-rolling/main amd64 Packages
+pipewire:
+  Installed: 1.6.8-1
+  Candidate: 1.6.9-2
+  Version table:
+     1.6.9-2 500
+        500 http://http.kali.org/kali kali-rolling/main amd64 Packages
+ *** 1.6.8-1 100
+        100 /var/lib/dpkg/status
+wireplumber:
+  Installed: 0.5.17-1
+  Candidate: 0.5.19-1
+  Version table:
+     0.5.19-1 500
+        500 http://http.kali.org/kali kali-rolling/main amd64 Packages
+ *** 0.5.17-1 100
+        100 /var/lib/dpkg/status

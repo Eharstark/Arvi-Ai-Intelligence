@@ -1,0 +1,878 @@
+import os
+import subprocess
+import tempfile
+import queue
+import threading
+import time
+import select
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+from groq import Groq
+from arvi_vision import (ArviVision, analyze_latest_frame, analyze_screen_event, calculate_frame_change)
+
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+
+STT_MODEL = "whisper-large-v3-turbo"
+
+MITHI_PYTHON = os.getenv(
+    "MITHI_PYTHON",
+    str(Path.home() / "Ezhar/VoiceModels/.venv-mithi-tiny/bin/python")
+)
+
+MITHI_RUN = os.getenv(
+    "MITHI_RUN",
+    str(Path.home() / "Ezhar/VoiceModels/mithi-tiny/run.py")
+)
+
+MITHI_THREADS = os.getenv("MITHI_THREADS", "4")
+
+RECORD_SECONDS = 8
+
+SYSTEM_PROMPT = """
+You are Arvi, a friendly, intelligent and supportive personal AI companion.
+
+IMPORTANT LANGUAGE RULES:
+- Always communicate in natural Hindi.
+- Use simple, conversational Hindi.
+- Avoid unnecessarily formal or robotic language.
+- Keep replies reasonably short because they will be spoken aloud.
+- Understand the user's ongoing work and ask meaningful follow-up questions.
+- Be proactive but never interrupt or overwhelm the user.
+- Do not invent personal information or claim to remember things
+  that are not present in the conversation.
+"""
+
+
+# --------------------------------------------------
+# INITIALIZATION
+# --------------------------------------------------
+
+if not GROQ_API_KEY:
+    raise SystemExit("GROQ_API_KEY is missing from .env")
+
+if not Path(MITHI_PYTHON).exists():
+    raise SystemExit(f"Mithi Python not found: {MITHI_PYTHON}")
+
+if not Path(MITHI_RUN).exists():
+    raise SystemExit(f"Mithi runner not found: {MITHI_RUN}")
+
+client = Groq(api_key=GROQ_API_KEY)
+
+messages = [
+    {"role": "system", "content": SYSTEM_PROMPT}
+]
+
+# Gmail is initialized only when requested.
+gmail_service = None
+voice_reader_module = None
+screen_vision = ArviVision()
+
+# --------------------------------------------------
+# CONTINUOUS SCREEN AWARENESS COORDINATION
+# --------------------------------------------------
+
+screen_alert_queue = queue.Queue(maxsize=1)
+screen_monitor_thread = None
+screen_monitor_stop = threading.Event()
+
+last_screen_alert = ""
+last_screen_alert_time = 0.0
+
+
+
+
+# --------------------------------------------------
+# EMAIL COMMAND DETECTION
+# --------------------------------------------------
+
+def is_email_command(text):
+    normalized = text.strip().lower()
+
+    commands = [
+        "ईमेल पढ़",
+        "मेल पढ़",
+        "ईमेल सुना",
+        "मेल सुना",
+        "ईमेल चेक",
+        "मेल चेक",
+        "इनबॉक्स पढ़",
+        "इनबॉक्स सुना",
+        "मेरे ईमेल",
+        "मेरे मेल",
+        "email read",
+        "read email",
+        "read my email",
+        "read emails",
+        "read my emails",
+        "check email",
+        "check my email",
+        "check emails",
+        "check my emails",
+        "read mail",
+        "read my mail"
+    ]
+
+    return any(command in normalized for command in commands)
+
+
+def is_read_all_email_command(text):
+    normalized = text.strip().lower()
+
+    commands = [
+        "read all my emails",
+        "read all emails",
+        "read all email",
+        "read every email",
+        "read every one of my emails",
+        "सारे ईमेल पढ़",
+        "सभी ईमेल पढ़",
+        "सारे मेल पढ़",
+        "सभी मेल पढ़"
+    ]
+
+    return any(command in normalized for command in commands)
+
+
+# --------------------------------------------------
+# BROWSER MEDIA CONTROL
+# --------------------------------------------------
+
+def handle_media_command(text):
+    normalized = " ".join(text.strip().lower().split())
+
+    commands = {
+        "play": [
+            "play music", "play song", "resume music",
+            "resume song", "resume playback",
+            "गाना चलाओ", "गाना बजाओ", "म्यूजिक चलाओ",
+            "gaana chalao", "gana chalao", "music chalao"
+        ],
+        "pause": [
+            "pause music", "pause song", "pause playback",
+            "गाना रोको", "गाना रोक दो", "म्यूजिक रोको",
+            "gaana roko", "gana roko", "music roko"
+        ],
+        "next": [
+            "next song", "next track", "skip song",
+            "अगला गाना", "अगला ट्रैक",
+            "agla gaana", "agla gana", "next gaana"
+        ],
+        "previous": [
+            "previous song", "previous track", "last song",
+            "पिछला गाना", "पिछला ट्रैक",
+            "pichla gaana", "pichla gana"
+        ],
+        "stop": [
+            "stop music", "stop song", "stop playback",
+            "गाना बंद करो", "म्यूजिक बंद करो",
+            "gaana band karo", "gana band karo", "music band karo"
+        ]
+    }
+
+    responses = {
+        "play": "ठीक है, चला रही हूँ।",
+        "pause": "गाना रोक दिया है।",
+        "next": "अगला गाना चला रही हूँ।",
+        "previous": "पिछला गाना चला रही हूँ।",
+        "stop": "म्यूजिक बंद कर दिया है।"
+    }
+
+    for action, phrases in commands.items():
+        if any(phrase in normalized for phrase in phrases):
+            try:
+                subprocess.run(
+                    ["playerctl", action],
+                    check=True,
+                    timeout=5,
+                    capture_output=True,
+                    text=True
+                )
+                speak_response(responses[action])
+
+            except subprocess.TimeoutExpired:
+                speak_response("मीडिया कंट्रोल का जवाब नहीं मिला।")
+
+            except subprocess.CalledProcessError as error:
+                print("Media control error:", error.stderr)
+                speak_response("अभी मीडिया कंट्रोल नहीं हो पाया।")
+
+            except FileNotFoundError:
+                speak_response("Playerctl उपलब्ध नहीं है।")
+
+            return True
+
+    return False
+
+
+# --------------------------------------------------
+# LIVE SCREEN VISION COMMANDS
+# --------------------------------------------------
+
+def is_screen_start_command(text):
+    normalized = text.strip().lower()
+
+    # Never interpret a stop request as a start request.
+    stop_words = ["stop", "बंद", "रोक", "रुको", "मत", "नहीं"]
+    if any(word in normalized for word in stop_words):
+        return False
+
+    screen_words = ["स्क्रीन", "स्कीन", "स्क्रिन", "स्क्रीन", "screen", "скрин"]
+    share_words = [
+        "share", "sharing", "शेयर", "शेर",
+        "शेरिंग", "शेरिक", "शेयरिंग", "шеринг"
+    ]
+    start_words = [
+        "start", "स्टार्ट", "शुरू", "शुरु", "शुगो", "शुलो",
+        "चालू", "karo", "kora", "kar do", "shuru",
+        "स्टार्ट करो", "शुरू करो"
+    ]
+
+    has_screen = any(word in normalized for word in screen_words)
+    has_sharing = any(word in normalized for word in share_words)
+    wants_start = any(word in normalized for word in start_words)
+
+    return has_screen and has_sharing and wants_start
+
+
+
+def is_screen_stop_command(text):
+    normalized = text.strip().lower()
+
+    commands = [
+        "स्क्रीन शेयर बंद",
+        "स्क्रीन शेयरिंग बंद",
+        "स्क्रीन शेयर रोक",
+        "स्क्रीन शेयरिंग रोक",
+        "screen share बंद",
+        "stop screen sharing",
+        "stop screen share",
+        "stop sharing"
+    ]
+
+    return any(command in normalized for command in commands)
+
+
+def is_screen_command(text):
+    normalized = text.strip().lower()
+
+    # Common direct requests.
+    commands = [
+        "मेरी स्क्रीन देखो",
+        "स्क्रीन देखो",
+        "स्क्रीन दिखाओ",
+        "स्क्रीन समझाओ",
+        "स्क्रीन पढ़ो",
+        "स्क्रीन पर क्या है",
+        "स्क्रीन पर क्या दिख रहा",
+        "स्क्रीन पे क्या दिख रहा",
+        "मेरे स्क्रीन देखो",
+        "मेरी स्क्रीन देखकर बताओ",
+        "मेरे स्क्रीन देख के बताओ",
+        "तुम मेरे स्क्रीन देखो",
+        "तुम मेरे स्क्रीन देके बोलो",
+        "क्या दिख रहा है",
+        "क्या दिखाई दे रहा है",
+        "मुझे बताओ क्या दिख रहा",
+        "look at my screen",
+        "check my screen",
+        "read my screen",
+        "analyze my screen",
+        "analyse my screen",
+        "describe my screen",
+        "tell me what you see",
+        "what is on my screen",
+        "which application am i using",
+        "which app is open",
+        "what application is open"
+    ]
+
+    if any(command in normalized for command in commands):
+        return True
+
+    # Flexible Hindi/Hinglish recognition.
+    screen_words = ["स्क्रीन", "screen", "स्क्रिन"]
+    action_words = [
+        "देख", "देख", "देके", "देखो", "बताओ",
+        "बोलो", "दिख", "दिखाय", "क्या",
+        "look", "tell", "show", "read",
+        "which", "application", "app", "open"
+    ]
+
+    has_screen = any(word in normalized for word in screen_words)
+    has_action = any(word in normalized for word in action_words)
+
+    return has_screen and has_action
+
+
+
+def screen_monitor_worker():
+    """Observe screen changes in background and queue important alerts."""
+
+    previous_frame = None
+    last_vision_check = 0.0
+
+    print("Arvi continuous screen monitoring started.")
+
+    while not screen_monitor_stop.is_set() and screen_vision.active:
+        try:
+            if screen_monitor_stop.wait(5):
+                break
+
+            frame = screen_vision.get_latest_frame()
+
+            if frame is None:
+                continue
+
+            if previous_frame is None:
+                previous_frame = frame
+                print("Screen baseline captured.")
+                continue
+
+            change_score = calculate_frame_change(
+                previous_frame, frame
+            )
+            previous_frame = frame
+
+            print(f"Screen change score: {change_score:.2f}")
+
+            if change_score < 14:
+                continue
+
+            now = time.monotonic()
+
+            if now - last_vision_check < 15:
+                continue
+
+            last_vision_check = now
+            print("Meaningful visual change detected. Checking with Groq...")
+
+            alert = analyze_screen_event(screen_vision)
+
+            if screen_monitor_stop.is_set():
+                break
+
+            if alert and alert.strip() != "NO_ALERT":
+                global last_screen_alert, last_screen_alert_time
+
+                clean_alert = " ".join(alert.strip().split())
+                now = time.monotonic()
+
+                if (
+                    clean_alert.casefold() == last_screen_alert.casefold()
+                    and now - last_screen_alert_time < 60
+                ):
+                    print("Duplicate screen alert suppressed.")
+                    continue
+
+                last_screen_alert = clean_alert
+                last_screen_alert_time = now
+
+                try:
+                    screen_alert_queue.put_nowait(clean_alert)
+                except queue.Full:
+                    try:
+                        screen_alert_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    screen_alert_queue.put_nowait(clean_alert)
+
+                print("Important screen event queued:", clean_alert)
+            else:
+                print("No important screen event.")
+
+        except Exception as error:
+            print("Screen monitor warning:", repr(error))
+            screen_monitor_stop.wait(5)
+
+    print("Arvi continuous screen monitoring stopped.")
+
+
+def start_screen_monitor():
+    global screen_monitor_thread
+
+    if screen_monitor_thread and screen_monitor_thread.is_alive():
+        return
+
+    screen_monitor_stop.clear()
+
+    screen_monitor_thread = threading.Thread(
+        target=screen_monitor_worker,
+        name="ArviScreenMonitor",
+        daemon=True
+    )
+    screen_monitor_thread.start()
+
+
+def stop_screen_monitor():
+    global screen_monitor_thread
+
+    screen_monitor_stop.set()
+
+    if screen_monitor_thread and screen_monitor_thread.is_alive():
+        screen_monitor_thread.join(timeout=3)
+
+    screen_monitor_thread = None
+
+    while True:
+        try:
+            screen_alert_queue.get_nowait()
+        except queue.Empty:
+            break
+
+
+def deliver_screen_alerts():
+    """Deliver only the latest screen alert; Enter has priority."""
+
+    latest_alert = None
+
+    while True:
+        try:
+            latest_alert = screen_alert_queue.get_nowait()
+        except queue.Empty:
+            break
+
+    if not latest_alert:
+        return False
+
+    ready, _, _ = select.select([sys.stdin], [], [], 0)
+    if ready:
+        sys.stdin.readline()
+        print("\\n🎤 Enter detected. Arvi is listening...")
+        return True
+
+    print("\\nArvi screen alert:", latest_alert)
+    return speak_screen_alert_interruptibly(latest_alert)
+
+
+def start_screen_sharing():
+    try:
+        if screen_vision.active:
+            speak_response("स्क्रीन शेयरिंग पहले से चालू है।")
+            return
+
+        speak_response(
+            "ठीक है, मैं स्क्रीन शेयरिंग शुरू कर रही हूँ। "
+            "कृपया GNOME में अनुमति दीजिए।"
+        )
+
+        screen_vision.start()
+        start_screen_monitor()
+
+        speak_response(
+            "स्क्रीन शेयरिंग शुरू हो गई है। "
+            "अब मैं महत्वपूर्ण स्क्रीन बदलावों पर ध्यान दूँगी।"
+        )
+
+    except Exception as error:
+        print("Screen sharing start error:", repr(error))
+        speak_response(
+            "माफ़ कीजिए, स्क्रीन शेयरिंग शुरू नहीं हो पाई।"
+        )
+
+
+def stop_screen_sharing():
+    if not screen_vision.active:
+        speak_response("अभी स्क्रीन शेयरिंग चालू नहीं है।")
+        return
+
+    stop_screen_monitor()
+    screen_vision.stop()
+
+    speak_response(
+        "स्क्रीन शेयरिंग बंद कर दी है।"
+    )
+
+
+def analyze_screen_for_user():
+    try:
+        if not screen_vision.active:
+            speak_response(
+                "पहले स्क्रीन शेयरिंग शुरू कीजिए।"
+            )
+            return
+
+        print("\nArvi is analyzing the latest live screen frame...")
+
+        answer = analyze_latest_frame(screen_vision)
+
+        print("\nScreen analysis completed.")
+        speak_response(answer)
+
+    except Exception as error:
+        print("Screen vision error:", repr(error))
+        speak_response(
+            "माफ़ कीजिए, मैं अभी आपकी स्क्रीन समझ नहीं पाई।"
+        )
+
+
+# --------------------------------------------------
+# READ EMAILS THROUGH EXISTING EMAIL PIPELINE
+# --------------------------------------------------
+
+def read_emails_for_user(mode="new"):
+    global gmail_service, voice_reader_module
+
+    try:
+        print("\n" + "=" * 50)
+        print("          ARVI - GMAIL EMAIL READER")
+        print("=" * 50)
+
+        if voice_reader_module is None:
+            print("\nLoading existing Gmail email reader...")
+            import voice_reader
+            voice_reader_module = voice_reader
+
+        if gmail_service is None:
+            print("\nConnecting to Gmail...")
+            gmail_service = voice_reader_module.authenticate_gmail()
+
+        if mode == "all":
+            print("\nReading all emails, including previously read emails...")
+        else:
+            print("\nReading only new emails not previously read by Arvi...")
+
+        voice_reader_module.read_emails(gmail_service, mode=mode)
+
+        speak_response(
+            "ईमेल पढ़ना पूरा हो गया। "
+            "अब बताइए, मैं आपकी और किस तरह मदद करूँ?"
+        )
+
+    except Exception as error:
+        print(f"\nEmail reading error: {error}")
+
+        speak_response(
+            "माफ़ कीजिए, अभी मैं आपके ईमेल नहीं पढ़ पाया। "
+            "कृपया थोड़ी देर बाद दोबारा कोशिश कीजिए।"
+        )
+
+
+# --------------------------------------------------
+# RECORD VOICE
+# --------------------------------------------------
+
+def record_voice(audio_path):
+    print("\n🎤 सुन रहा हूँ... अब बोलिए!")
+
+    command = [
+        "arecord",
+        "-D", "pulse",
+        "-f", "S16_LE",
+        "-r", "16000",
+        "-c", "1",
+        "-d", str(RECORD_SECONDS),
+        str(audio_path)
+    ]
+
+    try:
+        subprocess.run(command, check=True)
+        return True
+
+    except subprocess.CalledProcessError:
+        print("Microphone recording failed.")
+        return False
+
+    except FileNotFoundError:
+        print("arecord is not installed.")
+        return False
+
+
+# --------------------------------------------------
+# SPEECH TO TEXT
+# --------------------------------------------------
+
+def transcribe_audio(audio_path):
+    print("🧠 आपकी बात समझ रहा हूँ...")
+
+    with open(audio_path, "rb") as audio:
+        result = client.audio.transcriptions.create(
+            file=(audio_path.name, audio.read()),
+            model=STT_MODEL,
+            response_format="text"
+        )
+
+    return str(result).strip()
+
+
+# --------------------------------------------------
+# GENERATE NORMAL CHAT RESPONSE
+# --------------------------------------------------
+
+def generate_response(user_text):
+    messages.append({
+        "role": "user",
+        "content": user_text
+    })
+
+    response = client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=messages,
+        temperature=0.7,
+        max_completion_tokens=300
+    )
+
+    answer = response.choices[0].message.content
+
+    if not answer:
+        answer = "माफ़ कीजिए, मैं अभी जवाब नहीं दे पाया।"
+
+    messages.append({
+        "role": "assistant",
+        "content": answer
+    })
+
+    if len(messages) > 21:
+        del messages[1:3]
+
+    return answer.strip()
+
+
+# --------------------------------------------------
+# CHARVI TEXT TO SPEECH
+# --------------------------------------------------
+
+def speak_response(text):
+    print("\n🔊 Arvi:")
+    print(text)
+
+    with tempfile.NamedTemporaryFile(
+        suffix=".wav",
+        delete=False
+    ) as temp:
+        audio_path = Path(temp.name)
+
+    try:
+        command = [
+            MITHI_PYTHON,
+            MITHI_RUN,
+            "--device", "cpu",
+            "--threads", str(MITHI_THREADS),
+            "--lang", "hi",
+            "--voice", "charvi",
+            "--text", text,
+            "--out", str(audio_path)
+        ]
+
+        subprocess.run(command, check=True)
+
+        subprocess.run(
+            ["aplay", str(audio_path)],
+            check=True
+        )
+
+    except subprocess.CalledProcessError as error:
+        print(f"Charvi playback failed: {error}")
+
+    finally:
+        audio_path.unlink(missing_ok=True)
+
+
+def speak_screen_alert_interruptibly(text):
+    """Play a screen alert, but let Enter interrupt playback."""
+
+    print("\\n🔊 Arvi screen alert:")
+    print(text)
+
+    ready, _, _ = select.select([sys.stdin], [], [], 0)
+    if ready:
+        sys.stdin.readline()
+        print("\\n🎤 Enter detected. Arvi is listening...")
+        return True
+
+    with tempfile.NamedTemporaryFile(
+        suffix=".wav",
+        delete=False
+    ) as temp:
+        audio_path = Path(temp.name)
+
+    process = None
+
+    try:
+        command = [
+            MITHI_PYTHON,
+            MITHI_RUN,
+            "--device", "cpu",
+            "--threads", str(MITHI_THREADS),
+            "--lang", "hi",
+            "--voice", "charvi",
+            "--text", text,
+            "--out", str(audio_path)
+        ]
+
+        subprocess.run(command, check=True)
+
+        process = subprocess.Popen(["aplay", str(audio_path)])
+
+        while process.poll() is None:
+            ready, _, _ = select.select(
+                [sys.stdin], [], [], 0.1
+            )
+
+            if ready:
+                sys.stdin.readline()
+                print("\\n🎤 Enter detected. Stopping alert...")
+                process.terminate()
+
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+                return True
+
+        return False
+
+    except (subprocess.CalledProcessError, OSError) as error:
+        print(f"Screen alert playback failed: {error}")
+        return False
+
+    finally:
+        if process and process.poll() is None:
+            process.terminate()
+            process.wait()
+
+        audio_path.unlink(missing_ok=True)
+
+
+# --------------------------------------------------
+# MAIN CONVERSATION LOOP
+# --------------------------------------------------
+
+def main():
+    print("\n" + "=" * 50)
+    print("             ARVI - HINDI VOICE CHAT")
+    print("=" * 50)
+
+    print("\nनमस्ते! मैं Arvi हूँ।")
+
+    speak_response(
+        "नमस्ते! मैं Arvi हूँ। "
+        "आज आप कैसे हैं?"
+    )
+
+    try:
+        while True:
+
+            print(
+                "\nEnter दबाएँ और बोलना शुरू करें "
+                "(बाहर निकलने के लिए Ctrl+C): ",
+                end="",
+                flush=True
+            )
+
+            while True:
+                if deliver_screen_alerts():
+                    break
+
+                ready, _, _ = select.select(
+                    [sys.stdin], [], [], 0.5
+                )
+
+                if ready:
+                    sys.stdin.readline()
+                    break
+
+            with tempfile.NamedTemporaryFile(
+                suffix=".wav",
+                delete=False
+            ) as temp:
+                recording_path = Path(temp.name)
+
+            try:
+                if not record_voice(recording_path):
+                    continue
+
+                user_text = transcribe_audio(recording_path)
+
+                if not user_text:
+                    print(
+                        "आपकी आवाज़ समझ नहीं आई। "
+                        "कृपया दोबारा बोलिए।"
+                    )
+                    continue
+
+                print(f"\nआपने कहा: {user_text}")
+
+                normalized_text = user_text.strip().lower()
+
+                # Exit commands.
+                if normalized_text in [
+                    "बंद करो",
+                    "अलविदा",
+                    "बाय",
+                    "goodbye",
+                    "stop listening"
+                ]:
+                    speak_response(
+                        "ठीक है, फिर मिलते हैं। "
+                        "अपना ध्यान रखिए!"
+                    )
+                    break
+
+                # Start live screen sharing.
+                if is_screen_start_command(user_text):
+                    print("\n🖥️ Starting live screen sharing...")
+                    start_screen_sharing()
+                    continue
+
+                # Stop live screen sharing.
+                if is_screen_stop_command(user_text):
+                    print("\n🖥️ Stopping live screen sharing...")
+                    stop_screen_sharing()
+                    continue
+
+                # Analyze the latest live screen frame.
+                if is_screen_command(user_text):
+                    print("\n🖥️ Live screen analysis requested!")
+                    analyze_screen_for_user()
+                    continue
+
+                # Browser media commands.
+                if handle_media_command(user_text):
+                    continue
+
+                # Email reading command.
+                if is_email_command(user_text):
+                    print("\n📧 Email command detected!")
+
+                    if is_read_all_email_command(user_text):
+                        read_emails_for_user(mode="all")
+                    else:
+                        read_emails_for_user(mode="new")
+
+                    continue
+
+                # Normal conversation.
+                answer = generate_response(user_text)
+                speak_response(answer)
+
+            except Exception as error:
+                print(f"\nConversation error: {error}")
+
+            finally:
+                recording_path.unlink(missing_ok=True)
+
+    except KeyboardInterrupt:
+        print("\n\nArvi बंद हो रहा है। फिर मिलते हैं! ❤️")
+
+    finally:
+        stop_screen_monitor()
+
+        if screen_vision.active:
+            screen_vision.stop()
+
+
+if __name__ == "__main__":
+    main()
