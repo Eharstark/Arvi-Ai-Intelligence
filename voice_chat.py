@@ -112,6 +112,30 @@ stop_listener_stop = threading.Event()
 interruption_queue = queue.Queue(maxsize=1)
 wake_model = None
 
+# Desktop orb state coordination
+_state_callback = None
+shutdown_requested = threading.Event()
+
+
+def set_state_callback(callback):
+    global _state_callback
+    _state_callback = callback
+
+
+def _set_state(state_name):
+    if _state_callback is not None:
+        try:
+            _state_callback(state_name)
+        except Exception as error:
+            print(f"Orb state callback error: {error}")
+
+
+def request_shutdown():
+    shutdown_requested.set()
+    stop_listener_stop.set()
+    print("Desktop shutdown requested.")
+
+
 
 
 
@@ -911,7 +935,7 @@ def wait_for_wake_word():
 
         print("\n🎤 Silent standby. Say 'Arvi' followed by your request.")
 
-        while silent_standby.is_set():
+        while silent_standby.is_set() and not shutdown_requested.is_set():
             data = bytearray()
 
             while len(data) < frame_size:
@@ -944,6 +968,7 @@ def wait_for_wake_word():
                     speech_started = True
                     frames.extend(pre_roll)
                     print("🟢 Speech detected. Checking for wake word...")
+                    _set_state("listening")
 
             else:
                 frames.append(frame)
@@ -1438,9 +1463,11 @@ def speak_response(text):
     interruption_detected = threading.Event()
 
     try:
+        _set_state("thinking")
         synthesize_charvi(text, audio_path)
 
         stop_listener_stop.clear()
+        _set_state("speaking")
         playback_process = subprocess.Popen(
             ["aplay", str(audio_path)]
         )
@@ -1617,12 +1644,13 @@ def main():
     print("=" * 50)
 
     silent_standby.set()
+    _set_state("sleeping")
     print("\n🔇 Arvi is sleeping. Say 'Arvi' to wake me.")
 
     start_tts_worker()
 
     try:
-        while True:
+        while not shutdown_requested.is_set():
 
             # Always process an authorised playback follow-up first.
             try:
@@ -1637,6 +1665,8 @@ def main():
                 user_text = wait_for_wake_word()
 
                 if not user_text:
+                    if shutdown_requested.is_set():
+                        break
                     continue
 
                 silent_standby.clear()
@@ -1646,6 +1676,8 @@ def main():
             if user_text is None:
                 silent_standby.set()
                 continue
+
+            _set_state("thinking")
 
             # Deliver pending screen alerts only while Arvi is active.
             deliver_screen_alerts()
@@ -1782,11 +1814,13 @@ def main():
 
             finally:
                 silent_standby.set()
+                _set_state("sleeping")
 
     except KeyboardInterrupt:
         print("\n\nArvi बंद हो रहा है। फिर मिलते हैं! ❤️")
 
     finally:
+        _set_state("sleeping")
         stop_screen_monitor()
         stop_tts_worker()
 
