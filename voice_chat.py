@@ -1083,7 +1083,7 @@ def transcribe_audio(audio_path):
 # --------------------------------------------------
 
 
-def generate_response(user_text):
+def generate_response(user_text, on_sentence=None):
     # Cybersecurity conversations retain their independent memory.
     if cyber_brain.active:
         cyber_messages = cyber_brain.build_messages(user_text)
@@ -1246,11 +1246,35 @@ def generate_response(user_text):
             )
         })
 
-    answer = intelligence_router.generate(
-        context_messages,
-        user_text,
-        mode="normal"
-    )
+    if (
+        on_sentence is not None
+        and intelligence_router.classify(user_text, mode="normal") == "fast"
+    ):
+        answer_parts = []
+        pending = ""
+
+        for token in intelligence_router.generate_stream(
+            context_messages, user_text
+        ):
+            answer_parts.append(token)
+            pending += token
+
+            parts = re.split(r"(?<=[.!?।])\s+", pending)
+            for sentence in parts[:-1]:
+                if sentence.strip():
+                    on_sentence(sentence.strip())
+            pending = parts[-1]
+
+        if pending.strip():
+            on_sentence(pending.strip())
+
+        answer = "".join(answer_parts).strip()
+    else:
+        answer = intelligence_router.generate(
+            context_messages,
+            user_text,
+            mode="normal"
+        )
 
     if not answer:
         answer = "माफ़ कीजिए, मैं अभी जवाब नहीं दे पाया।"
@@ -1332,6 +1356,61 @@ def generate_response(user_text):
         del messages[1:3]
 
     return answer.strip()
+
+
+
+def generate_and_speak_response(user_text):
+    """Generate fast answers while Charvi speaks completed sentences."""
+    if (
+        cyber_brain.active
+        or intelligence_router.classify(user_text, mode="normal") != "fast"
+    ):
+        speak_response(generate_response(user_text))
+        return
+
+    speech_queue = queue.Queue()
+    finished = object()
+    result = {}
+    interrupted = threading.Event()
+
+    def produce():
+        try:
+            result["answer"] = generate_response(
+                user_text,
+                on_sentence=speech_queue.put
+            )
+        except Exception as error:
+            result["error"] = error
+        finally:
+            speech_queue.put(finished)
+
+    producer = threading.Thread(target=produce, daemon=True)
+    producer.start()
+    spoken = False
+
+    while True:
+        item = speech_queue.get()
+        if item is finished:
+            break
+
+        if interrupted.is_set() or silent_standby.is_set():
+            continue
+
+        if speak_response(item):
+            interrupted.set()
+            print("🛑 Remaining streamed sentences cancelled.")
+
+        spoken = True
+
+    producer.join()
+
+    if "error" in result:
+        print(f"Streaming generation error: {result['error']}")
+        if not spoken and not silent_standby.is_set():
+            speak_response("माफ़ कीजिए, जवाब देते समय एक समस्या आ गई।")
+    elif not spoken and result.get("answer") and not silent_standby.is_set():
+        speak_response(result["answer"])
+
 
 
 def listen_for_stop_command(playback_process, interruption_detected):
@@ -1505,6 +1584,8 @@ def speak_response(text):
             listener_thread.join(timeout=2)
 
         audio_path.unlink(missing_ok=True)
+
+    return interruption_detected.is_set()
 
 
 def speak_screen_alert_interruptibly(text):
@@ -1805,9 +1886,8 @@ def main():
                     print("\\n🟢 Arvi returned to normal mode.")
                     continue
 
-                # Normal conversation.
-                answer = generate_response(user_text)
-                speak_response(answer)
+                # Normal conversation: stream fast answers into Charvi.
+                generate_and_speak_response(user_text)
 
             except Exception as error:
                 print(f"\nConversation error: {error}")

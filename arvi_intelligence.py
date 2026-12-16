@@ -53,6 +53,35 @@ class IntelligenceRouter:
         answer = response.choices[0].message.content
         return answer.strip() if answer else ""
 
+    def generate_stream(self, messages, user_text):
+        """Yield visible response text as Groq generates it."""
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            reasoning_effort="low",
+            include_reasoning=False,
+            max_completion_tokens=1200,
+            temperature=0.5,
+            stream=True
+        )
+
+        received_text = False
+
+        for chunk in response:
+            if not chunk.choices:
+                continue
+
+            content = chunk.choices[0].delta.content
+
+            if content:
+                received_text = True
+                yield content
+
+        if not received_text:
+            raise RuntimeError(
+                "The streaming model returned an empty answer."
+            )
+
     def generate(self, messages, user_text, mode="normal"):
         level = self.classify(user_text, mode)
 
